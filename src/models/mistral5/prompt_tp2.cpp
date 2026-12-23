@@ -1,6 +1,6 @@
 // src/models/mistral5/prompt_tp2.cpp - a prompt on a --gpu-mode tensor pair: chunks of rows through both cards' halves of
 // each block, the routed experts split between the cards (their own copies, the rest staged from RAM), the residual
-// exchanged between the cards' rows, the MTP block's cache of the rows, and the session's prompt read.
+// exchanged between the cards' rows, and the MTP block's cache of the rows.
 #include "models/mistral5/prompt.hpp"
 
 #include "basalt/core/device_take.hpp"
@@ -145,6 +145,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
     };
     auto fallback = [&] {
         free_both();
+        lent_ = false;
         if (!ex->reclaim(worker, err, true)) return false;
         ex->grow(worker);
         if (!ex->prompt_begin(m_.stream(0), m_.stream(1), worker, err)) return false;
@@ -384,12 +385,13 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
                       rows_, tp_->pass_rows.size(), most0, most1, lat_mode, res_mode, sp ? "on" : "off");
     tp_->ex_gen = ex->generation();
     began_ = true;
+    lent_ = false;   // the image encoder's loan is part of this one
     return true;
 }
 
 bool TpPromptPath::end(std::string& err) {
-    if (!began_) return true;
-    began_ = false;
+    if (!holds_room()) return true;
+    began_ = lent_ = false;
     TpWorker& worker = m_.tp_worker();
     auto cleanup = [&](int r) {
         cudaStreamSynchronize(m_.stream(r));
@@ -413,7 +415,7 @@ bool TpPromptPath::end(std::string& err) {
     return true;
 }
 
-bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int64_t pos0,
+bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, const PictureRows& pics, int& rows, int64_t pos0,
                             const std::function<bool()>& stop_fn, bool& windows, std::string& err) {
     if (!begin(rows, windows, err)) return false;
     if (windows) return true;
@@ -463,7 +465,7 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
             tp_->io_h[kMaxChunk + i] = (int32_t) (p0 + i);
         }
         int32_t* b_io = tp_->mtp_io_h + (size_t) s * 2 * vr;
-        b_io[0] = tokens[(size_t) s * R];
+        b_io[0] = tp_->io_h[0];
         b_io[vr] = (int32_t) (p0 - 1);
         auto stage_rank = [&](int r) {
             TpRankPf& p = tp_->rk[r];
@@ -473,11 +475,10 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
             cudaMemcpyAsync(p.w.io, tp_->io_h, (size_t) nr * 4, cudaMemcpyHostToDevice, st);
             cudaMemcpyAsync(p.w.io + p.w.R, tp_->io_h + kMaxChunk, (size_t) nr * 4, cudaMemcpyHostToDevice, st);
             cudaEventRecord(p.staged, st);
-            if (sp)
-                embed_streams(m_.embedding(), p.w.io + sp_plans[(size_t) s].row0(r), sp_plans[(size_t) s].own_rows(r), E,
-                              p.w.streams, st);
-            else
-                embed_streams(m_.embedding(), p.w.io, nr, E, p.w.streams, st);
+            const int r0 = sp ? sp_plans[(size_t) s].row0(r) : 0, own = sp ? sp_plans[(size_t) s].own_rows(r) : nr;
+            embed_streams(m_.embedding(), p.w.io + r0, own, E, p.w.streams, st);
+            // through w.hn, dead until the readout: the next chunk's copy waits on the stream
+            pics.to_streams(p0 + r0, own, E, p.w.hn, p.w.streams, st);
         };
         m_.tp_worker().run_pair([&] { stage_rank(0); }, [&] { stage_rank(1); });
     }
@@ -905,55 +906,6 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
     if (m_.mtp(0)) sess.mtp_next_ = pos0 + rows - 1;
     sess.win_pos_ = pos0 + rows;
     sess.win_rows_ = 0;
-    return true;
-}
-
-bool Session::prefill_tp2(const model::PrefillRequest& r, std::string& err) {
-    if (!settle(r.pos, err)) return false;
-    hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
-    m_.draft_ctx(r.tokens, r.n_tokens, -1, stream_);
-    int done = 0;
-    bool windows = false;
-    for (int t0 = 0; t0 < r.n_tokens;) {
-        if (r.stop && r.stop()) break;
-        const int64_t at = r.pos + t0;
-        int n = r.n_tokens - t0;
-        if (t0 > 0 && !settle(at, err)) return false;
-        const bool tail = n <= chunk_from();
-        if (windows || tail) {
-            // End the prompt path (reclaiming VRAM slots) before decode tail windows run promotions.
-            if (!prompt_end(err)) return false;
-            n = std::min(w_.R, n);
-            if (!forward_tp2(r.tokens + t0, n, at, 0, 0, err)) return false;
-        } else {
-            if (!tp_prompt_->run_pass(*this, r.tokens + t0, n, at, r.stop, windows, err)) {
-                if (err == "cancelled") {
-                    err.clear();
-                    break;
-                }
-                return false;
-            }
-            if (windows) continue;   // retry this slice in decode windows
-        }
-        hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
-        t0 += n;
-        done = t0;
-        if (r.progress && (n > w_.R || t0 % (64 * w_.R) == 0 || t0 == r.n_tokens)) {
-            m_.tp_worker().run_pair([&] { cudaStreamSynchronize(stream_); }, [&] { cudaStreamSynchronize(r1_.stream); });
-            r.progress(t0);
-        }
-    }
-    head_rows_ = 0;
-    head_full_ = true;
-    bool s0 = false, s1 = false;
-    m_.tp_worker().run_pair([&] { s0 = cudaStreamSynchronize(stream_) == cudaSuccess; },
-                            [&] { s1 = cudaStreamSynchronize(r1_.stream) == cudaSuccess; });
-    if (!s0 || !s1 || m_.tp_timed_out_any()) {
-        m_.tp_recover_or_exit(2000);
-        err = "tensor-mode prompt sync failed";
-        return false;
-    }
-    if (done == r.n_tokens) stale_ = false;
     return true;
 }
 

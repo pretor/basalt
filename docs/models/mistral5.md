@@ -138,9 +138,10 @@ apart. A user turn of text and then one picture is rendered with the picture fir
 
 `--vision dynamic` is the one image mode: the encoder runs in the engine, on the main card, with its weights (3.1 GiB) staged in
 page-locked RAM; a picture borrows up to 0.85 GiB of the card from the expert copies while it is encoded and gives them back
-when the answer starts. `--vision cpu` and a GPU number (the sidecar) are refused; without `--vision` a request with an image
-gets a 400. A picture is read at its own aspect ratio, up to 1,540 pixels a side, one row of the model's width for each 28 x 28
-pixel cell, so a 448 x 336 picture is 192 rows plus 12 line breaks, and a 1,316 x 1,080 one about 1,900.
+when the answer starts. In [tensor mode](#two-cards) a request's pictures go two at a time, one on each card, and the room they
+borrow stays out for the prompt they belong to. `--vision cpu` and a GPU number (the sidecar) are refused; without `--vision` a
+request with an image gets a 400. A picture is read at its own aspect ratio, up to 1,540 pixels a side, one row of the model's
+width for each 28 x 28 pixel cell, so a 448 x 336 picture is 192 rows plus 12 line breaks, and a 1,316 x 1,080 one about 1,900.
 
 Checked on a short set of pictures (shapes and colours, printed text, a chart, a CPU graph, a diagram, a 56-pixel square): every
 answer names what the picture shows; two pictures in one turn keep their order; a picture in an earlier turn is answered from two
@@ -172,7 +173,7 @@ draft head is split the same way, its spare context rows on the second card. Eac
 the other (the hot ones, half the drafter's layer on each), every expert stays in pinned RAM, and the first card's CPU pool
 computes the ones neither card holds. Both cards read every token; the sums cross over P2P, or pinned host memory when CUDA
 reports no peer access (`--diag-tensor-link host|p2p` picks one). It runs one slot (`--max-running 1`), no batch windows,
-no `--vision` and no `--kv-pool`; with the drafter it needs the subset draft vocabulary (not `--draft-vocab none`).
+and no `--kv-pool`; with the drafter it needs the subset draft vocabulary (not `--draft-vocab none`).
 `mistral5_tp2_parity <pack>` checks it against one card (it skips without two GPUs).
 
 On Windows the RAM experts are pinned through host VMM, and the shared mapping's limit follows the cards' free memory

@@ -366,6 +366,20 @@ bool Mistral5Model::moe(const std::string& b, int layer, core::LoadPlan& reads, 
            mx8(b + "shexp_up", sf, E, reads, file, w.sh_up, err) && mx8(b + "shexp_down", E, sf, reads, file, w.sh_down, err);
 }
 
+bool Mistral5Model::stage_vision(std::string& err) {
+    if (!pack_.geo.vision) {
+        err = "--vision: the pack has no image encoder";
+        return false;
+    }
+    if (!vis_.stage(pack_, fd_, err)) {
+        err = "vision: " + err;
+        return false;
+    }
+    basalt::log::info("basalt mistral5", "image encoder: %.2f GiB staged in page-locked RAM, a picture takes %.2f GiB of the card "
+                      "while it is read", (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB);
+    return true;
+}
+
 model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan& reads,
                                   std::vector<std::unique_ptr<model::ModelSession>>&) {
     if (req.paths.empty()) return {model::Status::Error, "mistral5: no model path"};
@@ -484,12 +498,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             return fail("experts.layout: a blob is not an MXFP4 [up | down] expert of the geometry");
 
     // [vision] the encoder's weights in page-locked RAM; an encode borrows its buffers from the expert tier's slots
-    if (req.vision) {
-        if (!g.vision) return fail("--vision: the pack has no image encoder");
-        if (!vis_.stage(pack_, fd_, err)) return fail("vision: " + err);
-        basalt::log::info("basalt mistral5", "image encoder: %.2f GiB staged in page-locked RAM, a picture takes %.2f GiB of the card "
-                          "while it is read", (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB);
-    }
+    if (req.vision && !stage_vision(err)) return fail(err);
 
     // the context: what the weights leave, less the card's spare
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;

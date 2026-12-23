@@ -362,21 +362,36 @@ void SessionRuntime::enc_command(const std::string& cmd) {
             words.push_back(word);
         }
         if (words.empty() || words.size() % 2 != 0) fail = usage;
+        // pictures the session reads side by side go to it together, their files written in order after
+        const size_t lanes = (size_t) std::max(1, session().image_lanes());
+        std::vector<basalt::model::ModelSession::ImageRead> reads;
+        std::vector<std::vector<uint8_t>> files;
+        Clock::time_point te;
         for (size_t i = 0; i + 1 < words.size() && fail.empty(); i += 2) {
-            std::vector<uint8_t> bytes;
-            if (std::FILE* fi = basalt::platform::open_file_utf8(words[i], "rb")) {
-                uint8_t buf[16384];
-                for (size_t got = 0; (got = std::fread(buf, 1, sizeof buf, fi)) > 0;)
-                    bytes.insert(bytes.end(), buf, buf + got);
-                std::fclose(fi);
+            const size_t lane = i / 2 % lanes;
+            if (lane == 0) {
+                const size_t n = std::min(lanes, (words.size() - i) / 2);
+                files.assign(n, {});
+                reads.assign(n, {});
+                for (size_t k = 0; k < n && fail.empty(); ++k) {
+                    if (std::FILE* fi = basalt::platform::open_file_utf8(words[i + 2 * k], "rb")) {
+                        uint8_t buf[16384];
+                        for (size_t got = 0; (got = std::fread(buf, 1, sizeof buf, fi)) > 0;)
+                            files[k].insert(files[k].end(), buf, buf + got);
+                        std::fclose(fi);
+                    }
+                    reads[k].data = files[k].data();
+                    reads[k].bytes = files[k].size();
+                    if (files[k].empty()) fail = "cannot read the image " + words[i + 2 * k];
+                }
+                if (!fail.empty()) break;
+                te = Clock::now();
+                const basalt::model::Result er = session().encode_images(reads.data(), (int) n);
+                if (!er.ok()) { fail = er.message.empty() ? "image encoding failed" : er.message; break; }
             }
-            std::vector<float> rows;
-            int rows_n = 0;
-            basalt::model::ImageGrid grid;
-            const auto te = Clock::now();
-            const basalt::model::Result er = bytes.empty() ? basalt::model::Result{basalt::model::Status::Error, "cannot read the image " + words[i]}
-                                                           : session().encode_image(bytes.data(), bytes.size(), rows, rows_n, grid);
-            if (!er.ok()) { fail = er.message.empty() ? "image encoding failed" : er.message; break; }
+            std::vector<float>& rows = reads[lane].rows;
+            const int rows_n = reads[lane].n_rows;
+            const basalt::model::ImageGrid grid = reads[lane].grid;
             if (basalt::core::diagnostics().decode_timing)
                 basalt::log::info("basalt serve", "image %zu/%zu: grid %dx%d, %d rows, encoder %d ms",
                                   i / 2 + 1, words.size() / 2, grid.nx, grid.ny, rows_n, ms_since(te));

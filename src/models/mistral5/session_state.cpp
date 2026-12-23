@@ -113,7 +113,7 @@ model::Result Session::ensured(int64_t positions) {
 model::Result Session::kv_back(int64_t positions) { return ensured(positions); }
 
 uint64_t Session::kv_room_wanted(int64_t positions) {
-    if (m_.tp2() ? tp_prompt_->began() : prompt_->began()) return 0;
+    if (m_.tp2() ? tp_prompt_->holds_room() : prompt_->began()) return 0;
     if (m_.tp2()) {
         TpExpertStore* const ex = m_.tp_experts();
         if (!ex) return 0;
@@ -175,7 +175,7 @@ void Session::kv_trim(int64_t positions) {
 }
 
 void Session::kv_room_take() {
-    if (m_.tp2() ? tp_prompt_->began() : prompt_->began()) return;
+    if (m_.tp2() ? tp_prompt_->holds_room() : prompt_->began()) return;
     if (m_.tp2()) {
         TpExpertStore* const ex = m_.tp_experts();
         if (!ex || ex->closed_wanted(0, 0) == 0) return;

@@ -191,13 +191,11 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
 }
 
 // ---- [vision] a picture's block of rows (vision.hpp): its [IMG] rows the encoder's, its breaks and end the tokens' own.
-model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
-                                    model::ImageGrid& grid) {
-    ImageEncoder& enc = m_.encoder();
-    if (!enc.staged()) return {model::Status::NotImplemented, "mistral5: started without --vision"};
-    if (std::string e; !prompt_end(e)) return {model::Status::Error, "mistral5: " + e};
+
+// The embeddings of the break and end tokens.
+bool Session::image_tokens(std::vector<float>& brk, std::vector<float>& end) {
     const int E = g_.n_embd;
-    std::vector<float> brk((size_t) E), end((size_t) E);
+    brk.resize((size_t) E), end.resize((size_t) E);
     std::vector<uint16_t> raw((size_t) E);
     for (int t = 0; t < 2; ++t) {
         const int64_t id = t == 0 ? g_.img_break : g_.img_end;
@@ -205,7 +203,7 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
             std::copy(h + (size_t) id * E, h + (size_t) (id + 1) * E, raw.begin());
         } else if (core::device_copy(raw.data(), m_.embedding() + (size_t) id * E, (size_t) E * 2, cudaMemcpyDeviceToHost) !=
                    cudaSuccess) {
-            return {model::Status::Error, "mistral5: reading the image tokens' embeddings failed"};
+            return false;
         }
         float* o = t == 0 ? brk.data() : end.data();
         for (int i = 0; i < E; ++i) {
@@ -213,32 +211,28 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
             std::memcpy(o + i, &u, 4);
         }
     }
+    return true;
+}
+
+model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
+                                    model::ImageGrid& grid) {
+    if (m_.tp2()) {
+        ImageRead one;
+        one.data = data, one.bytes = bytes;
+        if (model::Result r = encode_images_tp2(&one, 1); !r.ok()) return r;
+        rows = std::move(one.rows), n_rows = one.n_rows, grid = one.grid;
+        return {};
+    }
+    ImageEncoder& enc = m_.encoder();
+    if (!enc.staged()) return {model::Status::NotImplemented, "mistral5: started without --vision"};
+    if (std::string e; !prompt_end(e)) return {model::Status::Error, "mistral5: " + e};
+    std::vector<float> brk, end;
+    if (!image_tokens(brk, end)) return {model::Status::Error, "mistral5: reading the image tokens' embeddings failed"};
     // the encoder's buffers: what the card has free above the tier's floor, else slots the tier lends (copies) or
     // grown ext slots it shrinks (homes) for the encode and restores after it (idea from #3055 by fortun8te)
     std::string err;
-    const uint64_t room = enc.region_bytes();
-    if (m_.tp2()) {
-        TpExpertStore* ex = m_.tp_experts();
-        size_t free_b = 0, total_b = 0;
-        const uint64_t floor_b = ex->free_floor();
-        const auto st = core::gpu_mem_info(&free_b, &total_b);
-        const bool borrow = (st != cudaSuccess || free_b < floor_b + room);
-        if (st != cudaSuccess) (void) cudaGetLastError();
-        if (borrow) {
-            cudaStreamSynchronize(stream_);
-            ex->lend(room, 0, m_.tp_worker(), /*allow_mtp=*/true);
-        }
-        grid = {};
-        const bool encoded = enc.encode(data, bytes, brk.data(), end.data(), rows, n_rows, grid.w, grid.h, err);
-        if (borrow) {
-            std::string rerr;
-            if (!ex->reclaim(m_.tp_worker(), rerr, true))
-                return {model::Status::Error, "mistral5: " + rerr};
-        }
-        if (!encoded) return {model::Status::Error, "mistral5: " + err};
-        return {};
-    }
     core::ExpertTier* tier = m_.tier();
+    const uint64_t room = enc.region_bytes();
     size_t free_b = 0, total_b = 0;
     if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
     const bool borrow = tier && free_b < tier->free_floor() + room;
@@ -276,39 +270,27 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     return {};
 }
 
+int Session::image_lanes() const { return m_.tp2() ? ImageEncoder::kLanes : 1; }
+
+model::Result Session::encode_images(ImageRead* reads, int n) {
+    return m_.tp2() ? encode_images_tp2(reads, n) : BatchSession::encode_images(reads, n);
+}
+
+void Session::images_done() { m_.encoder().release(); }
+
 // The picture's rows read as a prompt's tokens are: chunks, a short block in windows.
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                           const model::PrefillCallbacks&) {
-    if (m_.tp2()) {
-        if (stale_ && pos > 0) return stale();
-        if (n_rows < 1) return {model::Status::Error, "mistral5: a picture of no rows"};
-        if (pos + n_rows > m_.context()) return {model::Status::Refused, "mistral5: the prompt runs past the context"};
-        if (model::Result b = ensured(pos + n_rows); !b.ok()) return b;
-        std::string err;
-        stale_ = true;
-        if (!settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
-        if (!prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
-        hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
-        const int E = g_.n_embd;
-        for (int t0 = 0; t0 < n_rows;) {
-            const int n = std::min(w_.R, n_rows - t0);
-            if (t0 > 0 && !settle(pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
-            if (!forward_tp2(nullptr, n, pos + t0, 0, 0, err, false, false, rows + (size_t) t0 * E))
-                return {model::Status::Error, "mistral5: " + err};
-            hist_.insert(hist_.end(), (size_t) n, g_.img_token);
-            t0 += n;
-        }
-        head_rows_ = 0;
-        head_full_ = true;
-        bool s0 = false, s1 = false;
-        m_.tp_worker().run_pair([&] { s0 = cudaStreamSynchronize(stream_) == cudaSuccess; },
-                                [&] { s1 = cudaStreamSynchronize(r1_.stream) == cudaSuccess; });
-        if (!s0 || !s1) return {model::Status::Error, "mistral5: the picture failed"};
-        stale_ = false;
-        return {};
+    if (n_rows < 1) return {model::Status::Error, "mistral5: a picture of no rows"};
+    if (m_.tp2()) {   // a read of its [IMG] tokens with the rows in their place
+        const std::vector<int32_t> ids((size_t) n_rows, g_.img_token);
+        const model::PrefillImageSpan span{pos, rows, n_rows, {}};
+        model::PrefillRequest r;
+        r.tokens = ids.data(), r.n_tokens = n_rows, r.pos = pos;
+        r.images = &span, r.n_images = 1;
+        return prefill_chunk(r);
     }
     if (stale_ && pos > 0) return stale();
-    if (n_rows < 1) return {model::Status::Error, "mistral5: a picture of no rows"};
     if (pos + n_rows > m_.context()) return {model::Status::Refused, "mistral5: the prompt runs past the context"};
     if (model::Result b = ensured(pos + n_rows); !b.ok()) return b;
     std::string err;

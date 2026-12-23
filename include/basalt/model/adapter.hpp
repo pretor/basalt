@@ -561,6 +561,22 @@ public:
         (void) data; (void) bytes; (void) rows; (void) n_rows; (void) grid;
         return {Status::NotImplemented, "this model takes no images"};
     }
+    /// A picture of encode_images: its file's bytes, then what encode_image gives for it.
+    struct ImageRead {
+        const uint8_t* data = nullptr;
+        size_t bytes = 0;
+        std::vector<float> rows;
+        int n_rows = 0;
+        ImageGrid grid;
+    };
+    /// The pictures encode_images reads side by side (one a card), so how many are worth handing it at once.
+    virtual int image_lanes() const { return 1; }
+    /// encode_image for each of `n` pictures, at most image_lanes().
+    virtual Result encode_images(ImageRead* reads, int n) {
+        for (int i = 0; i < n; ++i)
+            if (Result r = encode_image(reads[i].data, reads[i].bytes, reads[i].rows, reads[i].n_rows, reads[i].grid); !r.ok()) return r;
+        return {};
+    }
     /// For a model whose encoder reads the shared preprocessor's patches (basalt/vision/preprocess.hpp and video.hpp):
     /// one picture's [n][768] or one two-frame video group's [n][1536] patch rows, in merge order, of a w x h canvas,
     /// to n / 4 embedding rows.  What lets the server send it video.

@@ -209,6 +209,7 @@ private:
     void* device_buf(uint64_t bytes, int rank = 0);
     bool pack_paired_downs(int rank, std::string& err);
     bool draft_vocab(std::string& err);
+    bool stage_vision(std::string& err);   ///< --vision: the image encoder's weights to page-locked RAM
     bool open_tier(const model::LoadRequest& req, const Sizing& sizing, core::LoadPlan& reads, std::string& err);
 
     // model_tp2.cpp: --gpu-mode tensor

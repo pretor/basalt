@@ -37,9 +37,12 @@ ImagePlan plan_image(int w, int h, int image_size);
 void preprocess(const vision::Image& src, const ImagePlan& p, std::vector<float>& planar);
 
 /// --vision: the encoder's BF16 weights staged in page-locked RAM once; an encode streams them through the card a layer at
-/// a time and takes its work buffers for the picture, then gives them back.
+/// a time and takes its work buffers for the picture, then gives them back. A lane is one card's encode: two lanes run side
+/// by side from two threads, each on its thread's card, from the same staged weights.
 class ImageEncoder {
 public:
+    static constexpr int kLanes = 2;
+
     ImageEncoder();
     ~ImageEncoder();
     ImageEncoder(const ImageEncoder&) = delete;
@@ -54,12 +57,18 @@ public:
     /// The device bytes an encode of the largest picture takes.
     uint64_t region_bytes() const;
 
+    /// Opens a lane's work buffers for the largest picture on the calling thread's card and keeps them for every picture
+    /// until release(). A lane not held takes a picture's own and gives them back after it.
+    bool hold(int lane, std::string& err);
+    bool held(int lane) const;
+    void release();
+
     /// A picture file's prompt block rows [block_rows][text width]: the [IMG] rows the encoder's, the [IMG_BREAK] and
     /// [IMG_END] rows `brk` and `end` (those tokens' embeddings).
     bool encode(const uint8_t* data, size_t bytes, const float* brk, const float* end, std::vector<float>& rows, int& n_rows,
-                int& w, int& h, std::string& err);
+                int& w, int& h, std::string& err, int lane = 0);
     /// The encoder's rows of a planar picture at a plan's size ([rows * cols][text width], cells in raster order).
-    bool run(const std::vector<float>& planar, const ImagePlan& p, std::vector<float>& rows, std::string& err);
+    bool run(const std::vector<float>& planar, const ImagePlan& p, std::vector<float>& rows, std::string& err, int lane = 0);
 
 private:
     struct Impl;

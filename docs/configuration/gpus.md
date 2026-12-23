@@ -324,8 +324,8 @@ Mistral 5 Nano with `--gpu 0,1 --gpu-mode tensor` splits every layer the same wa
 the head in 128-row stripes), but each routed expert lives whole on one card or the other, with every expert in pinned RAM
 and the CPU computing the ones neither card holds ([Mistral 5](../models/mistral5.md#two-cards)).
 
-- **Needs:** two sm_120 cards, one slot (`max-running 1`), no `vision`, no `kv-pool`; with the drafter, the subset draft
-  vocabulary.
+- **Needs:** two sm_120 cards, one slot (`max-running 1`), no `kv-pool`; with the drafter, the subset draft
+  vocabulary. Pictures are read with `vision` `dynamic`, two at a time.
 - **Link:** as above: P2P with peer access both ways, else pinned host memory; `--diag-tensor-link host|p2p` picks one.
 - **Room:** each card holds its half of the dense weights, its KV cells and window buffers; the experts fill what is left
   above `vram-reserve-mib` on each card. `--gpu-plan` prints each card's part ([precision](../precision/mistral5.md#tensor-mode)).

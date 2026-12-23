@@ -542,13 +542,6 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     const Geometry& g = pack_.geo;
     if (req.gpus.cards.size() != 2) return fail("--gpu-mode tensor requires exactly 2 GPUs");
     if (req.sessions > 1) return fail("--gpu-mode tensor supports --max-running 1 only");
-    if (req.vision) {
-        if (!g.vision) return fail("--vision: the pack has no image encoder");
-        if (!vis_.stage(pack_, fd_, err)) return fail("vision: " + err);
-        basalt::log::info("basalt mistral5",
-                          "image encoder (tp2): %.2f GiB staged in page-locked RAM, a picture takes %.2f GiB of GPU 0 while read",
-                          (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB);
-    }
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
     if (want < 1024 || (g.context_length > 0 && want > g.context_length))
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
@@ -840,6 +833,9 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
         ecfg.profile_layers = g.n_moe + 1;
         ecfg.profile_layer_lo = 0;
     }
+
+    // before the expert store sizes its RAM tier to what can still be pinned
+    if (req.vision && !stage_vision(err)) return fail(err);
 
     tp_experts_ = std::make_unique<TpExpertStore>();
     if (!tp_experts_->open(ecfg, *tp_worker_, reads, err)) return fail(err);

@@ -3,6 +3,7 @@
 // from page-locked RAM.
 #include "models/mistral5/vision.hpp"
 
+#include "basalt/core/on_device.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/platform/file.hpp"
@@ -135,7 +136,46 @@ struct ImageEncoder::Impl {
     uint8_t* host = nullptr;   // page-locked: globals then every layer's slices
     uint64_t host_bytes = 0;
 
+    // a lane's work buffers, streams and cuBLAS handle on its card
+    struct Lane {
+        int dev = -1;
+        uint8_t* base = nullptr;
+        cudaStream_t s = nullptr, cs = nullptr;
+        cudaEvent_t ready[2] = {}, freed[2] = {};
+        cublasHandle_t blas = nullptr;
+
+        bool open(uint64_t bytes, std::string& err) {
+            bool ok = cuda_ok(cudaGetDevice(&dev), "the encoder's card", err) &&
+                      cuda_ok(cudaMalloc((void**) &base, bytes), "the encoder's buffers", err) &&
+                      cuda_ok(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream", err) &&
+                      cuda_ok(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking), "stream", err);
+            for (int i = 0; ok && i < 2; ++i)
+                ok = cuda_ok(cudaEventCreateWithFlags(&ready[i], cudaEventDisableTiming), "event", err) &&
+                     cuda_ok(cudaEventCreateWithFlags(&freed[i], cudaEventDisableTiming), "event", err);
+            ok = ok && blas_ok(cublasCreate(&blas), "cublasCreate", err);
+            if (!ok) close();
+            return ok;
+        }
+        void close() {
+            if (dev < 0) return;
+            const core::OnDevice on(dev);
+            if (s) cudaStreamSynchronize(s);
+            if (cs) cudaStreamSynchronize(cs);
+            if (blas) cublasDestroy(blas);
+            for (int i = 0; i < 2; ++i) {
+                if (ready[i]) cudaEventDestroy(ready[i]);
+                if (freed[i]) cudaEventDestroy(freed[i]);
+            }
+            if (s) cudaStreamDestroy(s);
+            if (cs) cudaStreamDestroy(cs);
+            if (base) cudaFree(base);
+            *this = Lane{};
+        }
+    };
+    Lane lane[kLanes];
+
     ~Impl() {
+        for (Lane& l : lane) l.close();
         if (host) cudaFreeHost(host);
     }
     int max_patches() const {
@@ -294,8 +334,23 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err) {
     return true;
 }
 
+bool ImageEncoder::hold(int lane, std::string& err) {
+    if (!impl_ || lane < 0 || lane >= kLanes) {
+        err = "no image encoder";
+        return false;
+    }
+    return held(lane) || impl_->lane[lane].open(region_bytes(), err);
+}
+
+bool ImageEncoder::held(int lane) const { return impl_ && lane >= 0 && lane < kLanes && impl_->lane[lane].base; }
+
+void ImageEncoder::release() {
+    if (!impl_) return;
+    for (Impl::Lane& l : impl_->lane) l.close();
+}
+
 bool ImageEncoder::encode(const uint8_t* data, size_t bytes, const float* brk, const float* end, std::vector<float>& rows,
-                          int& n_rows, int& w, int& h, std::string& err) {
+                          int& n_rows, int& w, int& h, std::string& err, int lane) {
     if (!impl_) {
         err = "no image encoder";
         return false;
@@ -315,7 +370,7 @@ bool ImageEncoder::encode(const uint8_t* data, size_t bytes, const float* brk, c
     std::vector<float> planar;
     preprocess(img, p, planar);
     std::vector<float> cells;
-    if (!run(planar, p, cells, err)) return false;
+    if (!run(planar, p, cells, err, lane)) return false;
     const int E = impl_->E;
     w = p.w();
     h = p.h();
@@ -331,32 +386,28 @@ bool ImageEncoder::encode(const uint8_t* data, size_t bytes, const float* brk, c
     return true;
 }
 
-bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std::vector<float>& out, std::string& err) {
-    const Impl& m = *impl_;
+bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std::vector<float>& out, std::string& err, int lane) {
+    Impl& m = *impl_;
     const int gx = p.cols * 2, gy = p.rows * 2, n = gx * gy, W = m.W, F = m.F, E = m.E, H = m.heads, hd = m.hd;
     const int pp = 3 * m.patch * m.patch, nm = n / 4;
-    if (p.cols < 1 || p.rows < 1 || n > m.max_patches() || planar.size() != (size_t) 3 * p.w() * p.h()) {
+    if (lane < 0 || lane >= kLanes || p.cols < 1 || p.rows < 1 || n > m.max_patches() ||
+        planar.size() != (size_t) 3 * p.w() * p.h()) {
         err = "a picture outside the encoder's plan";
         return false;
     }
-    Impl::Region r = m.carve(nullptr, n);
-    uint8_t* base = nullptr;
-    cudaStream_t s = nullptr, cs = nullptr;
-    cudaEvent_t ready[2] = {}, freed[2] = {};
-    cublasHandle_t blas = nullptr;
-    bool ok = cuda_ok(cudaMalloc((void**) &base, r.bytes), "the encoder's buffers", err) &&
-              cuda_ok(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream", err) &&
-              cuda_ok(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking), "stream", err);
-    for (int i = 0; ok && i < 2; ++i)
-        ok = cuda_ok(cudaEventCreateWithFlags(&ready[i], cudaEventDisableTiming), "event", err) &&
-             cuda_ok(cudaEventCreateWithFlags(&freed[i], cudaEventDisableTiming), "event", err);
-    ok = ok && blas_ok(cublasCreate(&blas), "cublasCreate", err);
-    if (ok) {
-        r = m.carve(base, n);
-        cublasSetStream(blas, s);
-        cublasSetWorkspace(blas, r.ws, kCublasWorkspace);
-        cublasSetMathMode(blas, CUBLAS_DEFAULT_MATH);
-    }
+    Impl::Lane& ln = m.lane[lane];
+    const bool keep = ln.base != nullptr;   // hold()'s buffers fit any picture
+    if (!keep && !ln.open(m.carve(nullptr, n).bytes, err)) return false;
+    const core::OnDevice on(ln.dev);
+    const Impl::Region r = m.carve(ln.base, n);
+    const cudaStream_t s = ln.s, cs = ln.cs;
+    cudaEvent_t(&ready)[2] = ln.ready;
+    cudaEvent_t(&freed)[2] = ln.freed;
+    const cublasHandle_t blas = ln.blas;
+    cublasSetStream(blas, s);
+    cublasSetWorkspace(blas, r.ws, kCublasWorkspace);
+    cublasSetMathMode(blas, CUBLAS_DEFAULT_MATH);
+    bool ok = true;
     const float one = 1.f, zero = 0.f;
     // Y[rows][out] (+)= X[rows][in] . Wt[out][in]^T; X, Wt of type `in_t`, Y of type `out_t`
     auto linear = [&](const void* X, const void* Wt, void* Y, int rows_, int in, int outn, cudaDataType in_t,
@@ -448,16 +499,9 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
         err = e.what();
         ok = false;
     }
-    if (s) cudaStreamSynchronize(s);
-    if (cs) cudaStreamSynchronize(cs);
-    if (blas) cublasDestroy(blas);
-    for (int i = 0; i < 2; ++i) {
-        if (ready[i]) cudaEventDestroy(ready[i]);
-        if (freed[i]) cudaEventDestroy(freed[i]);
-    }
-    if (s) cudaStreamDestroy(s);
-    if (cs) cudaStreamDestroy(cs);
-    if (base) cudaFree(base);
+    cudaStreamSynchronize(s);
+    cudaStreamSynchronize(cs);
+    if (!keep) ln.close();
     return ok;
 }
 
