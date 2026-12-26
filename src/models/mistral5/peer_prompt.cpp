@@ -13,7 +13,6 @@
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 
-#include <cstdlib>
 #include <algorithm>
 #include <stdexcept>
 
@@ -283,17 +282,12 @@ bool PeerPrompt::begin(int rows, int total_rows, cudaStream_t main_st) {
         return false;
     }
 
-    static const bool late = [] {
-        const char* s = std::getenv("BASALT_MISTRAL5_PEER_LATE_MERGE");
-        return !(s && std::atoi(s) == 0);
-    }();
-    if (late) {   // optional: without it the peer's partial is merged before the mixer
-        bool room = true;
-        local_sum_ = (float*) core::device_take(main_bufs_, (size_t) rows * LT * sizeof(float), room);
-        if (!room) {
-            cudaGetLastError();
-            local_sum_ = nullptr;
-        }
+    // Without room for this buffer the peer's partial is merged before the mixer, not after the shared MLP.
+    bool room = true;
+    local_sum_ = (float*) core::device_take(main_bufs_, (size_t) rows * LT * sizeof(float), room);
+    if (!room) {
+        cudaGetLastError();
+        local_sum_ = nullptr;
     }
 
     // Separate pinned host regions for input (xq_lat + ids + rw) and output (partial) so transfers never alias.
@@ -448,12 +442,15 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, const floa
     const Geometry& g = m_.geo();
     const int NE = g.n_expert;
     if (!lat_ready) quantize_latent(lat, rows, st);
+    if (staging_ && routed_) return experts_routed(l, lat, ids, rows, out, st);   // (no second card)
     const int32_t* local_ids = peer_ ? peer_->launch(l, route_act_, ids, rw, rows, st) : ids;
     if (staging_) cudaStreamWaitEvent(st, copied_[l % banks_], 0);
     const bool colmajor_dn = m_.tier() && m_.tier()->sparse_down();
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
                     reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, local_ids, rows,
                     (int64_t) rows * g.n_used, out, st, colmajor_dn, m_.tier() && m_.tier()->fmt(l).down_sectors);
+    if (l == 0) pass_rows_ += rows;
+    if (staging_ && !hold_ && l + 1 == g.n_moe && pass_timed_ && cudaEventRecord(pass_ev_[1], st) == cudaSuccess) timed_rows_ = pass_rows_;
     if (staging_ && !hold_) {
         cudaEventRecord(done_[l % banks_], st);   // only the last chunk releases the layer's staging
         // Let the first sort and products launch before another transfer can block their first use.
